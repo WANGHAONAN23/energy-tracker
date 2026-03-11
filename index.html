@@ -1,0 +1,581 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>個人能量追蹤表</title>
+  <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+</head>
+<body>
+  <div id="root"></div>
+  <script type="text/babel">
+    /import React, { useState, useEffect } from 'react';
+import { 
+  Download, 
+  Plus, 
+  Trash2, 
+  Activity, 
+  Share2, 
+  Copy, 
+  Link, 
+  CheckCircle2, 
+  X, 
+  ChevronLeft, 
+  ChevronRight,
+  CloudUpload,
+  Loader2,
+  Settings
+} from 'lucide-react';
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInWithCustomToken, signInAnonymously, onAuthStateChanged } from 'firebase/auth';
+import { getFirestore, doc, setDoc, onSnapshot } from 'firebase/firestore';
+
+// --- 初始化 Firebase ---
+const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+
+// --- 定義燈號狀態與顏色 ---
+const STATUSES = {
+  1: { label: '完美進行中', color: 'bg-emerald-500' },
+  2: { label: '尚未開始', color: 'bg-slate-300' },
+  3: { label: '嚴重落後/求助', color: 'bg-rose-500' },
+  4: { label: '客戶有冰', color: 'bg-sky-400' },
+  5: { label: '有點落後/加緊', color: 'bg-amber-400' }
+};
+
+// --- 初始化預設資料 ---
+const initialProjects = [
+  { id: 1, name: '順天天璞', amount: 150, start: '2025-12-02', end: '2026-03-30', status: 1 },
+  { id: 2, name: '長虹天擎', amount: 80, start: '2026-01-25', end: '2026-03-01', status: 1 },
+  { id: 3, name: '順天夏朵(毛胚)', amount: 800, start: '2025-05-02', end: '2026-06-30', status: 1 },
+  { id: 4, name: '中科匯', amount: 200, start: '2025-12-22', end: '2026-03-31', status: 1 },
+  { id: 5, name: '黎明路(舊翻修)', amount: 1000, start: '2025-09-01', end: '2026-05-31', status: 1 },
+];
+
+export default function App() {
+  const [projects, setProjects] = useState(initialProjects);
+  const [viewYear, setViewYear] = useState(2026);
+  const [assistantName, setAssistantName] = useState(''); // 新增助理姓名狀態
+  
+  // --- 雲端與分享狀態 ---
+  const [user, setUser] = useState(null);
+  const [shareId, setShareId] = useState(new URLSearchParams(window.location.search).get('share'));
+  const [showShareModal, setShowShareModal] = useState(false);
+  const [shareLink, setShareLink] = useState('');
+  const [copySuccess, setCopySuccess] = useState(false);
+
+  // --- Google Sheets 同步狀態 ---
+  const [isSyncing, setIsSyncing] = useState(false);
+  const [showGasModal, setShowGasModal] = useState(false);
+  const [gasUrl, setGasUrl] = useState(localStorage.getItem('gasAppUrl') || '');
+
+  // 產生跨兩年的月份視圖
+  const displayMonths = [
+    ...Array.from({ length: 12 }, (_, i) => ({ year: viewYear, month: i + 1 })),
+    ...Array.from({ length: 12 }, (_, i) => ({ year: viewYear + 1, month: i + 1 }))
+  ];
+
+  // 1. 初始化登入驗證
+  useEffect(() => {
+    const initAuth = async () => {
+      try {
+        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+          await signInWithCustomToken(auth, __initial_auth_token);
+        } else {
+          await signInAnonymously(auth);
+        }
+      } catch (err) {
+        console.error("Auth Error:", err);
+      }
+    };
+    initAuth();
+    const unsubscribe = onAuthStateChanged(auth, setUser);
+    return () => unsubscribe();
+  }, []);
+
+  // 2. 載入與監聽雲端資料
+  useEffect(() => {
+    if (!user) return;
+
+    let docRef;
+    if (shareId) {
+      docRef = doc(db, 'artifacts', appId, 'public', 'data', 'shared_boards', shareId);
+    } else {
+      docRef = doc(db, 'artifacts', appId, 'users', user.uid, 'boards', 'default');
+    }
+
+    const unsubscribe = onSnapshot(docRef, (docSnap) => {
+      if (docSnap.exists()) {
+        setProjects(docSnap.data().projects || []);
+        setAssistantName(docSnap.data().assistantName || ''); // 讀取助理姓名
+      } else if (!shareId) {
+        setDoc(docRef, { projects: initialProjects, assistantName: '' }).catch(console.error);
+      }
+    }, (error) => {
+      console.error("Firestore Error:", error);
+    });
+
+    return () => unsubscribe();
+  }, [user, shareId]);
+
+  // 3. 雲端儲存函式
+  const saveToCloud = async (newProjects, newName = assistantName) => {
+    if (!user) return;
+    setProjects(newProjects); 
+    setAssistantName(newName);
+    
+    try {
+      let docRef;
+      if (shareId) {
+        docRef = doc(db, 'artifacts', appId, 'public', 'data', 'shared_boards', shareId);
+      } else {
+        docRef = doc(db, 'artifacts', appId, 'users', user.uid, 'boards', 'default');
+      }
+      await setDoc(docRef, { projects: newProjects, assistantName: newName });
+    } catch (error) {
+      console.error("Save Error:", error);
+    }
+  };
+
+  // 4. 操作專案功能
+  const updateProject = (id, field, value) => {
+    const newProjects = projects.map(p => p.id === id ? { ...p, [field]: value } : p);
+    saveToCloud(newProjects);
+  };
+
+  const deleteProject = (id) => {
+    const newProjects = projects.filter(p => p.id !== id);
+    saveToCloud(newProjects);
+  };
+
+  const addProject = () => {
+    const newId = projects.length > 0 ? Math.max(...projects.map(p => p.id)) + 1 : 1;
+    const newProjects = [...projects, {
+      id: newId,
+      name: '',
+      amount: 0,
+      start: new Date().toISOString().split('T')[0],
+      end: new Date(new Date().setMonth(new Date().getMonth() + 3)).toISOString().split('T')[0],
+      status: 2
+    }];
+    saveToCloud(newProjects);
+  };
+
+  // 5. 分享功能
+  const handleCreateShareLink = async () => {
+    if (!user) return;
+    const newShareId = crypto.randomUUID();
+    const docRef = doc(db, 'artifacts', appId, 'public', 'data', 'shared_boards', newShareId);
+    
+    await setDoc(docRef, { projects });
+    
+    const link = `${window.location.origin}${window.location.pathname}?share=${newShareId}`;
+    setShareLink(link);
+    setShowShareModal(true);
+    setCopySuccess(false);
+  };
+
+  const copyToClipboard = () => {
+    const el = document.createElement('textarea');
+    el.value = shareLink;
+    document.body.appendChild(el);
+    el.select();
+    document.execCommand('copy');
+    document.body.removeChild(el);
+    setCopySuccess(true);
+    setTimeout(() => setCopySuccess(false), 2000);
+  };
+
+  // 6. 計算與匯出 Excel
+  const calculateDays = (start, end) => {
+    if (!start || !end) return 0;
+    const diffTime = Math.abs(new Date(end) - new Date(start));
+    return Math.ceil(diffTime / (1000 * 60 * 60 * 24));
+  };
+
+  const isMonthInRange = (year, month, startDateStr, endDateStr) => {
+    if (!startDateStr || !endDateStr) return false;
+    const start = new Date(startDateStr);
+    const end = new Date(endDateStr);
+    const monthStart = new Date(year, month - 1, 1);
+    const monthEnd = new Date(year, month, 0);
+    return start <= monthEnd && end >= monthStart;
+  };
+
+  // 統一產生完美的 2D 陣列資料 (供 CSV 與 Google Sheets 使用)
+  const getFormatted2DArray = () => {
+    const rows = [];
+    const totalCols = 7 + displayMonths.length;
+    // 補齊每列長度，避免寫入 Excel 或 Sheets 時格式錯亂
+    const padRow = (arr) => {
+      const newArr = [...arr];
+      while(newArr.length < totalCols) newArr.push("");
+      return newArr;
+    };
+
+    // 表頭與圖例
+    rows.push(padRow(["助理姓名", "血液能量進度條"]));
+    rows.push(padRow([assistantName || "未填寫", "為了讓你永遠保持在最佳狀態", "", "", "", "", "燈號狀況", "1. 完美進行中", "2. 尚未開始", "3. 嚴重落後", "4. 客戶有冰", "5. 有點落後"]));
+    rows.push(padRow([]));
+
+    // 欄位標題
+    const header1 = ["助理", "個案名稱", "個案金額", "開工日期", "預計完工", "天數", "狀況燈", `${viewYear}年度`, ...Array(11).fill(""), `${viewYear+1}年度`];
+    rows.push(padRow(header1));
+
+    const header2 = ["", "", "", "", "", "", ""];
+    displayMonths.forEach(m => header2.push(`${m.month}月`));
+    rows.push(padRow(header2));
+
+    // 資料列
+    projects.forEach(p => {
+      const days = calculateDays(p.start, p.end);
+      // 將第一欄從空字串改為助理姓名
+      const row = [assistantName || "未填寫", p.name, p.amount, p.start, p.end, days, p.status];
+      displayMonths.forEach(m => {
+        if (isMonthInRange(m.year, m.month, p.start, p.end)) {
+          row.push(p.status); // 落入期間填寫燈號
+        } else {
+          row.push("");
+        }
+      });
+      rows.push(padRow(row));
+    });
+
+    return rows;
+  };
+
+  // 1. 匯出 CSV (改用共用的 getFormatted2DArray)
+  const handleExportCSV = () => {
+    let csvContent = "data:text/csv;charset=utf-8,\uFEFF";
+    const rows = getFormatted2DArray();
+    rows.forEach(row => {
+      csvContent += row.join(",") + "\n";
+    });
+
+    const encodedUri = encodeURI(csvContent);
+    const link = document.createElement("a");
+    link.setAttribute("href", encodedUri);
+    link.setAttribute("download", `個人能量追蹤表.csv`);
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+  };
+
+  // 2. 提交至 Google Sheets API
+  const handleSyncToSheets = async () => {
+    if (!gasUrl) {
+      setShowGasModal(true); // 沒有網址的話，自動開啟設定彈窗
+      return;
+    }
+
+    if (!assistantName.trim()) {
+      alert('請先在左上角填寫「助理姓名」再提交喔！');
+      return;
+    }
+
+    setIsSyncing(true);
+    try {
+      const rows = getFormatted2DArray();
+      // 改為傳送包含姓名與資料的 JSON 物件
+      const payload = {
+        assistantName: assistantName.trim() || "未命名",
+        data: rows
+      };
+      
+      const response = await fetch(gasUrl, {
+        method: 'POST',
+        body: JSON.stringify(payload),
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' } 
+      });
+      
+      const result = await response.json();
+      if (result.status === 'success') {
+        alert(`✨ 成功同步至 Google Sheets！(已更新「${payload.assistantName}」的分頁)`);
+      } else {
+        alert('同步失敗：' + result.message);
+      }
+    } catch (error) {
+      alert('連線失敗，請檢查網址是否正確，或是 Apps Script 的權限設定。\n錯誤訊息：' + error.message);
+    } finally {
+      setIsSyncing(false);
+    }
+  };
+
+  // 儲存 Google Sheets 設定
+  const saveGasUrl = () => {
+    localStorage.setItem('gasAppUrl', gasUrl);
+    setShowGasModal(false);
+  };
+
+  return (
+    <div className="min-h-screen bg-slate-50 text-slate-800 p-4 md:p-8 font-sans">
+      <div className="max-w-[1400px] mx-auto bg-white rounded-2xl shadow-xl border border-slate-200 overflow-hidden">
+        
+        {/* 頭部區塊 */}
+        <div className="bg-gradient-to-br from-slate-900 via-slate-800 to-slate-900 text-white p-6 md:p-8">
+          <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-6">
+            <div>
+              <h1 className="text-3xl font-bold flex items-center gap-3 tracking-wide">
+                <Activity className="text-emerald-400" size={32} />
+                個人能量追蹤表
+                {shareId && <span className="ml-3 bg-indigo-500/20 text-indigo-200 text-sm px-3 py-1 rounded-full font-bold flex items-center gap-1.5 border border-indigo-400/30"><Share2 size={14}/> 協作模式</span>}
+              </h1>
+              
+              <div className="mt-4 flex items-center gap-2">
+                <div className="flex items-center bg-slate-950/50 rounded-lg px-3 py-2 border border-slate-700/50 shadow-inner">
+                  <span className="text-slate-400 text-sm font-medium mr-2">助理姓名：</span>
+                  <input
+                    type="text"
+                    value={assistantName}
+                    onChange={(e) => saveToCloud(projects, e.target.value)}
+                    placeholder="輸入姓名..."
+                    className="bg-transparent border-none outline-none text-emerald-300 font-bold w-32 focus:ring-0 placeholder-slate-600"
+                  />
+                </div>
+              </div>
+            </div>
+            
+            <div className="flex flex-wrap items-center gap-3">
+              {/* 年份切換 */}
+              <div className="flex items-center gap-2 bg-slate-950/40 p-1.5 rounded-xl border border-slate-700/50 backdrop-blur-sm">
+                <button onClick={() => setViewYear(viewYear - 1)} className="p-2 hover:bg-slate-700/50 rounded-lg transition-colors text-slate-300 hover:text-white"><ChevronLeft size={18}/></button>
+                <span className="text-base font-bold w-20 text-center text-slate-100">{viewYear} 年</span>
+                <button onClick={() => setViewYear(viewYear + 1)} className="p-2 hover:bg-slate-700/50 rounded-lg transition-colors text-slate-300 hover:text-white"><ChevronRight size={18}/></button>
+              </div>
+
+              <button onClick={addProject} className="flex items-center gap-2 bg-white/10 hover:bg-white/20 transition-colors px-4 py-2.5 rounded-xl text-sm font-semibold border border-white/5">
+                <Plus size={18} /> 新增專案
+              </button>
+
+              {/* 新增的 Sheets 同步區塊 */}
+              <button 
+                onClick={handleSyncToSheets} 
+                disabled={isSyncing}
+                className="flex items-center gap-2 bg-amber-500 hover:bg-amber-600 transition-colors px-4 py-2.5 rounded-xl text-sm font-semibold shadow-lg shadow-amber-500/20 text-white disabled:opacity-70"
+              >
+                {isSyncing ? <Loader2 size={18} className="animate-spin" /> : <CloudUpload size={18} />}
+                {isSyncing ? '同步中...' : '提交至 Sheets'}
+              </button>
+              <button 
+                onClick={() => setShowGasModal(true)} 
+                className="p-2.5 bg-white/10 hover:bg-white/20 transition-colors rounded-xl text-white border border-white/5" 
+                title="Google Sheets 設定"
+              >
+                <Settings size={18} />
+              </button>
+
+              <button onClick={handleExportCSV} className="flex items-center gap-2 bg-emerald-500 hover:bg-emerald-600 transition-colors px-4 py-2.5 rounded-xl text-sm font-semibold shadow-lg shadow-emerald-500/20 text-white">
+                <Download size={18} /> 匯出 Excel
+              </button>
+              <button onClick={handleCreateShareLink} className="flex items-center gap-2 bg-indigo-500 hover:bg-indigo-600 transition-colors px-4 py-2.5 rounded-xl text-sm font-semibold shadow-lg shadow-indigo-500/20 text-white">
+                <Share2 size={18} /> 分享連結
+              </button>
+            </div>
+          </div>
+
+          {/* 燈號圖例 */}
+          <div className="mt-8 flex flex-wrap gap-4 text-sm bg-white/5 p-4 rounded-xl border border-white/5">
+            <span className="font-bold text-slate-300 flex items-center mr-2">燈號說明：</span>
+            {Object.entries(STATUSES).map(([key, val]) => (
+              <div key={key} className="flex items-center gap-2 bg-white/5 px-3 py-1.5 rounded-lg">
+                <span className={`w-3.5 h-3.5 rounded-full ${val.color} shadow-sm border border-white/10`}></span>
+                <span className="text-slate-200 font-medium">{key}. {val.label}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        {/* 表格區塊 */}
+        <div className="overflow-x-auto">
+          <table className="w-full text-sm text-left border-collapse">
+            <thead>
+              <tr className="bg-slate-100/50 text-slate-700 border-b border-slate-200">
+                <th rowSpan={2} className="p-4 text-center w-14 sticky left-0 bg-slate-50/95 backdrop-blur z-20 shadow-[1px_0_0_0_#e2e8f0]">操作</th>
+                <th rowSpan={2} className="p-4 min-w-[200px] sticky left-[56px] bg-slate-50/95 backdrop-blur z-20 shadow-[1px_0_0_0_#e2e8f0]">個案名稱</th>
+                <th rowSpan={2} className="p-4 min-w-[100px] border-r border-slate-200">金額(萬)</th>
+                <th rowSpan={2} className="p-4 min-w-[140px] border-r border-slate-200">開工日期</th>
+                <th rowSpan={2} className="p-4 min-w-[140px] border-r border-slate-200">預計完工</th>
+                <th rowSpan={2} className="p-4 w-20 text-center text-slate-500 border-r border-slate-200 font-semibold">總天數</th>
+                <th rowSpan={2} className="p-4 min-w-[150px] border-r border-slate-200">狀況燈號</th>
+                <th colSpan={12} className="p-3 text-center font-bold bg-blue-50/50 border-b border-r border-slate-200 text-blue-800">{viewYear} 年度</th>
+                <th colSpan={12} className="p-3 text-center font-bold bg-indigo-50/50 border-b border-slate-200 text-indigo-800">{viewYear + 1} 年度</th>
+              </tr>
+              <tr className="bg-slate-50 text-slate-600 border-b border-slate-200">
+                {displayMonths.map((m, idx) => (
+                  <th key={idx} className={`p-2 text-center text-xs font-bold min-w-[36px] w-9 border-r border-slate-200 ${m.year === viewYear ? 'bg-blue-50/30' : 'bg-indigo-50/30'}`}>
+                    {m.month}月
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {projects.length === 0 ? (
+                <tr>
+                  <td colSpan={31} className="p-12 text-center text-slate-400 bg-slate-50/30">
+                    <div className="flex flex-col items-center justify-center gap-3">
+                      <Activity size={48} className="text-slate-200" />
+                      <p className="text-base font-medium">目前尚無專案資料，請點擊右上角「新增專案」開始規劃。</p>
+                    </div>
+                  </td>
+                </tr>
+              ) : (
+                projects.map((p) => (
+                  <tr key={p.id} className="hover:bg-blue-50/30 transition-colors group">
+                    <td className="p-2 text-center sticky left-0 bg-white group-hover:bg-blue-50/50 z-10 shadow-[1px_0_0_0_#e2e8f0]">
+                      <button onClick={() => deleteProject(p.id)} className="text-slate-400 hover:text-rose-500 p-2 rounded-lg hover:bg-rose-50 transition-all" title="刪除專案">
+                        <Trash2 size={18} />
+                      </button>
+                    </td>
+                    <td className="p-0 sticky left-[56px] bg-white group-hover:bg-blue-50/50 z-10 shadow-[1px_0_0_0_#e2e8f0]">
+                      <input 
+                        type="text" 
+                        value={p.name} 
+                        onChange={e => updateProject(p.id, 'name', e.target.value)} 
+                        className="w-full h-full p-4 bg-transparent outline-none focus:bg-blue-50 font-bold text-slate-800 placeholder-slate-300"
+                        placeholder="輸入專案名稱..."
+                      />
+                    </td>
+                    <td className="p-0 border-r border-slate-100">
+                      <input 
+                        type="number" 
+                        value={p.amount} 
+                        onChange={e => updateProject(p.id, 'amount', e.target.value)} 
+                        className="w-full h-full p-4 bg-transparent outline-none focus:bg-blue-50 text-slate-700 font-medium"
+                      />
+                    </td>
+                    <td className="p-0 border-r border-slate-100">
+                      <input 
+                        type="date" 
+                        value={p.start} 
+                        onChange={e => updateProject(p.id, 'start', e.target.value)} 
+                        className="w-full h-full p-4 bg-transparent outline-none focus:bg-blue-50 text-slate-600"
+                      />
+                    </td>
+                    <td className="p-0 border-r border-slate-100">
+                      <input 
+                        type="date" 
+                        value={p.end} 
+                        onChange={e => updateProject(p.id, 'end', e.target.value)} 
+                        className="w-full h-full p-4 bg-transparent outline-none focus:bg-blue-50 text-slate-600"
+                      />
+                    </td>
+                    <td className="p-4 border-r border-slate-100 text-center font-mono font-bold text-slate-500 bg-slate-50/50">
+                      {calculateDays(p.start, p.end)}
+                    </td>
+                    <td className="p-2 border-r border-slate-100">
+                      <select 
+                        value={p.status} 
+                        onChange={e => updateProject(p.id, 'status', parseInt(e.target.value))} 
+                        className="w-full p-2.5 bg-slate-50 outline-none cursor-pointer text-slate-700 font-medium rounded-lg hover:bg-slate-100 border border-slate-200 focus:border-blue-400 focus:ring-2 focus:ring-blue-100 transition-all"
+                      >
+                        {Object.entries(STATUSES).map(([key, val]) => (
+                          <option key={key} value={key}>{key}. {val.label}</option>
+                        ))}
+                      </select>
+                    </td>
+                    
+                    {/* 動態進度條 (Timeline) */}
+                    {displayMonths.map((m, idx) => {
+                      const active = isMonthInRange(m.year, m.month, p.start, p.end);
+                      return (
+                        <td key={idx} className="border-r border-slate-100/50 p-1 relative">
+                          {active && (
+                            <div 
+                              className={`w-full h-7 rounded shadow-sm ${STATUSES[p.status].color} opacity-90 transition-all hover:opacity-100 hover:scale-[1.05] cursor-default`}
+                              title={`${m.year}年${m.month}月 - ${p.name}`}
+                            ></div>
+                          )}
+                        </td>
+                      );
+                    })}
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {/* 分享連結彈窗 */}
+      {showShareModal && (
+        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4 z-50">
+          <div className="bg-white rounded-2xl shadow-2xl w-full max-w-lg overflow-hidden animate-in fade-in zoom-in duration-200">
+             <div className="flex justify-between items-center p-6 border-b border-slate-100 bg-slate-50/80">
+              <h3 className="font-bold text-xl text-slate-800 flex items-center gap-2"><Link size={22} className="text-indigo-600"/> 取得專屬協作連結</h3>
+              <button onClick={() => setShowShareModal(false)} className="text-slate-400 hover:text-slate-700 bg-white hover:bg-slate-100 p-1.5 rounded-lg transition-colors">
+                <X size={20} />
+              </button>
+            </div>
+            <div className="p-8">
+               <p className="text-base text-slate-600 mb-6 leading-relaxed">
+                 只要擁有此連結的夥伴，都可以與您<span className="font-bold text-indigo-600 px-1">共同查看並即時編輯</span>這份專案進度表！
+               </p>
+               <div className="flex gap-3">
+                 <input 
+                   readOnly 
+                   value={shareLink} 
+                   className="flex-1 border border-slate-200 rounded-xl p-3 outline-none bg-slate-50 text-slate-600 text-sm font-mono focus:border-indigo-300 focus:ring-4 focus:ring-indigo-50 transition-all"
+                 />
+                 <button 
+                   onClick={copyToClipboard}
+                   className={`px-6 py-3 text-white font-bold rounded-xl shadow-lg transition-all flex items-center gap-2 ${copySuccess ? 'bg-emerald-500 hover:bg-emerald-600 shadow-emerald-500/20' : 'bg-indigo-600 hover:bg-indigo-700 shadow-indigo-500/20'}`}
+                 >
+                   {copySuccess ? <><CheckCircle2 size={18}/> 已複製</> : <><Copy size={18}/> 複製</>}
+                 </button>
+               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Google Sheets 設定彈窗 */}
+      {showGasModal && (
+        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4 z-50">
+          <div className="bg-white rounded-2xl shadow-2xl w-full max-w-lg overflow-hidden animate-in fade-in zoom-in duration-200">
+             <div className="flex justify-between items-center p-6 border-b border-slate-100 bg-amber-50/80">
+              <h3 className="font-bold text-xl text-amber-900 flex items-center gap-2"><Settings size={22} className="text-amber-600"/> Google Sheets 同步設定</h3>
+              <button onClick={() => setShowGasModal(false)} className="text-slate-400 hover:text-slate-700 bg-white hover:bg-slate-100 p-1.5 rounded-lg transition-colors">
+                <X size={20} />
+              </button>
+            </div>
+            <div className="p-8">
+               <p className="text-sm text-slate-600 mb-4 leading-relaxed">
+                 要啟用自動寫入功能，請先在您的 Google 表單設定 <strong>Apps Script</strong>，並將部署產生的 <strong>Web App URL</strong> 貼在下方。
+               </p>
+               <input 
+                 type="text"
+                 placeholder="https://script.google.com/macros/s/..."
+                 value={gasUrl} 
+                 onChange={(e) => setGasUrl(e.target.value)}
+                 className="w-full border border-slate-300 rounded-xl p-3 outline-none bg-slate-50 text-slate-700 text-sm focus:border-amber-400 focus:ring-4 focus:ring-amber-50 transition-all mb-6"
+               />
+               <div className="flex justify-end gap-3">
+                 <button onClick={() => setShowGasModal(false)} className="px-5 py-2.5 text-slate-600 font-bold hover:bg-slate-100 rounded-xl transition-all">
+                   取消
+                 </button>
+                 <button 
+                   onClick={saveGasUrl}
+                   className="px-6 py-2.5 text-white font-bold rounded-xl shadow-lg bg-amber-500 hover:bg-amber-600 shadow-amber-500/20 transition-all"
+                 >
+                   儲存設定
+                 </button>
+               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+    </div>
+  );
+}/
+  </script>
+</body>
+</html>
+
+
